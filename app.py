@@ -28,7 +28,6 @@ DEFAULT_PAYLOAD = """{e1} █▓█▓█▓█▓█▓█▓█▓█▓█▓
 FLAG_EMOJIS = ["🎗️", "💀", "🔥", "😈", "⚠️", "☠️", "🩸", "⚡", "🕷️", "💢", "🌀", "💣", "🪓", "❄️", "🤬", "👹", "👺", "😡", "🤡", "👿", "🖤", "❤️‍🔥", "💔", "🗡️", "🔪", "⛓️", "🕸️", "🌑", "🌪️", "🌋", "💥", "☄️", "🌩️"]
 
 # ─────────────────────── MULTI-USER STATE ───────────────────────
-# Stores state per browser session
 user_states = {}
 
 def get_state():
@@ -39,7 +38,7 @@ def get_state():
     if bid not in user_states:
         user_states[bid] = {
             "sessions": {}, 
-            "proxy": "http://oqerrmdi:c1849knkbeq0@191.96.254.138:6185", 
+            "proxy": "", 
             "target": "",
             "gc_link": "",
             "thread_id": "",
@@ -68,7 +67,9 @@ DEVICES = [
 
 def build_client(sessionid, proxy=None):
     cl = Client()
-    if proxy:
+    if proxy and proxy.strip():
+        if not proxy.startswith("http"):
+            proxy = "http://" + proxy
         cl.set_proxy(proxy)
     rng = random.Random(hashlib.sha256(sessionid.encode()).hexdigest())
     m, model, dev, av, ar, dpi, res = rng.choice(DEVICES)
@@ -95,7 +96,6 @@ def account_worker(st, uname):
             emoji = random.choice(FLAG_EMOJIS)
             msg = st["payload"].replace("{hater}", st["target"]).replace("{e1}", emoji)
             
-            # Send Message
             s["client"].direct_send(msg, thread_ids=[int(st["thread_id"])])
             
             st["total_sent"] += 1
@@ -105,7 +105,6 @@ def account_worker(st, uname):
             add_log(st, f"@{uname} sent payload. Next in {int(st['delay'])}s.", "OK")
             fail_count = 0
             
-            # NC Logic
             if random.random() < 0.15: 
                 nc_emoji = random.choice(FLAG_EMOJIS)
                 nc_title = f"{st['target']} तेरी बहन की चूत || {nc_emoji} ||"
@@ -126,14 +125,11 @@ def account_worker(st, uname):
             cooldown = min(120 * fail_count, 900)
             add_log(st, f"@{uname} flagged by IG. Cooling {cooldown}s.", "ERR")
             s["next_send"] = time.time() + cooldown
-        except requests.exceptions.ProxyError:
-            add_log(st, f"@{uname} Proxy is dead. Fix proxy or remove session.", "ERR")
-            time.sleep(20)
-            fail_count += 1
         except Exception as e:
             fail_count += 1
-            if fail_count > 5:
-                add_log(st, f"@{uname} Network Failure. Pausing.", "ERR")
+            err_msg = str(e)
+            if fail_count > 3:
+                add_log(st, f"@{uname} Error: {err_msg[:50]}", "ERR")
                 s["next_send"] = time.time() + 30
                 fail_count = 0
             time.sleep(2)
@@ -179,6 +175,23 @@ def get_api_state():
         "logs": st["logs"]
     })
 
+@app.route('/api/test_proxy', methods=['POST'])
+@login_required
+def test_proxy():
+    st = get_state()
+    proxy = request.json.get("proxy", "").strip()
+    if not proxy:
+        return jsonify({"success": True, "msg": "No proxy to test."})
+        
+    if not proxy.startswith("http"):
+        proxy = "http://" + proxy
+        
+    try:
+        r = requests.get("http://api.ipify.org", proxies={"http": proxy, "https": proxy}, timeout=10)
+        return jsonify({"success": True, "msg": f"Proxy works! Server IP is {r.text}"})
+    except Exception as e:
+        return jsonify({"success": False, "error": f"Proxy is DEAD from server: {str(e)[:50]}"})
+
 @app.route('/api/add_session', methods=['POST'])
 @login_required
 def add_session():
@@ -187,13 +200,6 @@ def add_session():
     if not sid: return jsonify({"success": False, "error": "Empty session"})
     
     try:
-        # First, test if the proxy is even alive
-        if st["proxy"]:
-            try:
-                requests.get("http://api.ipify.org", proxies={"http": st["proxy"], "https": st["proxy"]}, timeout=10)
-            except Exception:
-                return jsonify({"success": False, "error": "Proxy is dead. Please provide a working proxy."})
-        
         cl = build_client(sid, st["proxy"])
         cl.login_by_sessionid(sid)
         info = cl.account_info()
@@ -206,7 +212,7 @@ def add_session():
         add_log(st, f"Added session @{uname}", "OK")
         return jsonify({"success": True})
     except Exception as e:
-        return jsonify({"success": False, "error": str(e)[:60]})
+        return jsonify({"success": False, "error": f"Login Failed: {str(e)[:60]}"})
 
 @app.route('/api/remove_session', methods=['POST'])
 @login_required
@@ -233,11 +239,6 @@ def save_config():
     if m: st["thread_id"] = m.group(1)
     else: st["thread_id"] = ""
     
-    if "payload" in data:
-        add_log(st, f"Custom payload updated ({len(st['payload'])} chars)", "OK")
-    elif "gc_link" in data and m:
-        add_log(st, f"GC Link set: {st['thread_id']}", "OK")
-        
     return jsonify({"success": True})
 
 @app.route('/api/toggle', methods=['POST'])
@@ -278,25 +279,50 @@ LOGIN_TEMPLATE = """
     <title>Rexi Login</title>
     <script src="https://cdn.tailwindcss.com"></script>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
-    <style> body { font-family: 'Inter', sans-serif; background-color: #f8fafc; } </style>
+    <style> 
+        body { font-family: 'Inter', sans-serif; background-color: #f8fafc; } 
+        .card { box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.05), 0 8px 10px -6px rgba(0, 0, 0, 0.01); }
+    </style>
 </head>
 <body class="flex items-center justify-center h-screen">
-    <div class="bg-white p-8 rounded-2xl shadow-xl border border-slate-200 w-96">
+    <div class="card bg-white p-8 rounded-2xl border border-slate-200 w-full max-w-sm">
         <div class="flex justify-center mb-6">
-            <div class="w-12 h-12 bg-slate-900 rounded-xl flex items-center justify-center text-white text-2xl shadow-lg">⚡</div>
+            <div class="w-12 h-12 bg-slate-900 rounded-xl flex items-center justify-center text-white text-2xl shadow-lg">
+                <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z"></path></svg>
+            </div>
         </div>
         <h1 class="text-xl font-bold text-center text-slate-900 mb-2">Restricted Access</h1>
         <p class="text-xs text-center text-slate-500 mb-6">Enter the secret key to access the panel.</p>
         
         {% if error %}
-        <div class="bg-red-50 text-red-600 text-sm p-3 rounded-lg mb-4 text-center border border-red-200">{{ error }}</div>
+        <div class="bg-red-50 text-red-600 text-xs p-3 rounded-lg mb-4 text-center border border-red-200 font-medium">{{ error }}</div>
         {% endif %}
         
-        <form method="POST">
-            <input type="password" name="key" placeholder="Enter Access Key" class="w-full bg-slate-50 border border-slate-300 rounded-lg p-3 text-slate-900 mb-4 focus:outline-none focus:border-slate-900" required>
-            <button type="submit" class="w-full bg-slate-900 text-white font-bold py-3 rounded-lg hover:bg-slate-800 transition">Verify & Login</button>
+        <form method="POST" id="loginForm">
+            <input type="password" name="key" placeholder="Enter Access Key" class="w-full bg-slate-50 border border-slate-300 rounded-lg p-3 text-slate-900 mb-4 text-sm focus:outline-none focus:border-slate-900 transition" required>
+            <button type="submit" class="w-full bg-slate-900 text-white font-semibold py-3 rounded-lg hover:bg-slate-800 transition shadow-md">Verify & Login</button>
         </form>
     </div>
+
+    <script>
+        // Audio Engine
+        const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        function playClick() {
+            if (audioCtx.state === 'suspended') audioCtx.resume();
+            const osc = audioCtx.createOscillator();
+            const gain = audioCtx.createGain();
+            osc.type = 'sine';
+            osc.frequency.setValueAtTime(1000, audioCtx.currentTime);
+            osc.frequency.exponentialRampToValueAtTime(400, audioCtx.currentTime + 0.05);
+            gain.gain.setValueAtTime(0.1, audioCtx.currentTime);
+            gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.05);
+            osc.connect(gain);
+            gain.connect(audioCtx.destination);
+            osc.start();
+            osc.stop(audioCtx.currentTime + 0.05);
+        }
+        document.getElementById('loginForm').addEventListener('submit', playClick);
+    </script>
 </body>
 </html>
 """
@@ -313,110 +339,108 @@ HTML_TEMPLATE = """
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
     <style>
         body { font-family: 'Inter', sans-serif; background-color: #f8fafc; color: #0f172a; }
-        .card { background: white; border-radius: 16px; box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.05), 0 2px 4px -1px rgba(0, 0, 0, 0.03); border: 1px solid #e2e8f0; }
-        .input-field { width: 100%; background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 10px; padding: 12px 16px; color: #0f172a; font-size: 14px; transition: all 0.2s; }
-        .input-field:focus { outline: none; border-color: #3b82f6; box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.1); }
-        .btn-primary { background: #0f172a; color: white; padding: 10px 20px; border-radius: 8px; font-weight: 600; font-size: 14px; transition: background 0.2s; }
-        .btn-primary:hover { background: #1e293b; }
-        .badge { padding: 4px 8px; border-radius: 6px; font-size: 11px; font-weight: 700; letter-spacing: 0.5px; }
+        .card { background: white; border-radius: 16px; box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.02), 0 2px 4px -1px rgba(0, 0, 0, 0.02); border: 1px solid #e2e8f0; transition: transform 0.2s, box-shadow 0.2s; }
+        .card:hover { box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.05); }
+        .input-field { width: 100%; background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 8px; padding: 10px 14px; color: #0f172a; font-size: 13px; transition: all 0.2s; }
+        .input-field:focus { outline: none; border-color: #0f172a; box-shadow: 0 0 0 3px rgba(15, 23, 42, 0.1); background: #fff;}
+        .btn-primary { background: #0f172a; color: white; padding: 10px 18px; border-radius: 8px; font-weight: 600; font-size: 13px; transition: all 0.2s; box-shadow: 0 2px 4px rgba(0,0,0,0.1); }
+        .btn-primary:hover { background: #1e293b; transform: translateY(-1px); }
+        .btn-primary:active { transform: translateY(0); }
+        .badge { padding: 3px 6px; border-radius: 4px; font-size: 10px; font-weight: 700; letter-spacing: 0.5px; text-transform: uppercase;}
         .badge-ok { background: #dcfce7; color: #166534; }
         .badge-err { background: #fee2e2; color: #991b1b; }
         .badge-warn { background: #fef3c7; color: #92400e; }
-        .switch { position: relative; display: inline-block; width: 60px; height: 34px; }
+        .switch { position: relative; display: inline-block; width: 50px; height: 28px; }
         .switch input { opacity: 0; width: 0; height: 0; }
-        .slider { position: absolute; cursor: pointer; top: 0; left: 0; right: 0; bottom: 0; background-color: #cbd5e1; transition: .4s; border-radius: 34px; }
-        .slider:before { position: absolute; content: ""; height: 26px; width: 26px; left: 4px; bottom: 4px; background-color: white; transition: .4s; border-radius: 50%; }
+        .slider { position: absolute; cursor: pointer; top: 0; left: 0; right: 0; bottom: 0; background-color: #cbd5e1; transition: .3s; border-radius: 34px; }
+        .slider:before { position: absolute; content: ""; height: 20px; width: 20px; left: 4px; bottom: 4px; background-color: white; transition: .3s; border-radius: 50%; box-shadow: 0 2px 4px rgba(0,0,0,0.2); }
         input:checked + .slider { background-color: #10b981; }
-        input:checked + .slider:before { transform: translateX(26px); }
+        input:checked + .slider:before { transform: translateX(22px); }
+        
+        /* Log Entry animations */
+        @keyframes slideIn { from { opacity: 0; transform: translateY(-5px); } to { opacity: 1; transform: translateY(0); } }
+        .log-entry { animation: slideIn 0.2s ease-out; }
     </style>
 </head>
-<body class="p-4 md:p-8 min-h-screen">
-    <div class="max-w-3xl mx-auto space-y-6">
+<body class="p-4 md:p-8 min-h-screen pb-20">
+    <div class="max-w-4xl mx-auto space-y-6">
 
-        <!-- Top Nav -->
-        <div class="flex justify-between items-center mb-2">
-            <div class="text-lg font-bold flex items-center gap-2">
-                Rexi Panel <span class="text-[10px] bg-slate-900 text-white px-2 py-0.5 rounded-full">v2.1</span>
+        <!-- Header -->
+        <div class="flex justify-between items-end border-b border-slate-200 pb-4 mb-2">
+            <div>
+                <h1 class="text-2xl font-bold text-slate-900 tracking-tight flex items-center gap-2">
+                    Rexi Panel <span class="text-[10px] bg-slate-900 text-white px-2 py-0.5 rounded-md font-mono">v3.0</span>
+                </h1>
+                <p class="text-sm text-slate-500 mt-1">Manage sessions, payloads, and dispatch engine.</p>
             </div>
-            <a href="/logout" class="text-xs font-bold text-red-500 hover:text-red-700 bg-red-50 px-3 py-1.5 rounded-lg transition">Logout</a>
+            <a href="/logout" class="text-xs font-semibold text-slate-500 hover:text-red-600 transition flex items-center gap-1 bg-white border border-slate-200 px-3 py-1.5 rounded-lg shadow-sm">
+                <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1"></path></svg>
+                Logout
+            </a>
         </div>
 
-        <!-- Stats Grid -->
+        <!-- Stats -->
         <div class="grid grid-cols-2 md:grid-cols-4 gap-4">
-            <div class="card p-5">
-                <div class="flex justify-between items-center text-slate-400 text-xs font-bold mb-1">
-                    <span>TOTAL DISPATCHED</span><span>📤</span>
-                </div>
-                <div id="stat_total" class="text-3xl font-black text-slate-900">0</div>
-                <div class="text-xs text-slate-400 mt-1">Payloads this session</div>
+            <div class="card p-5 border-l-4 border-l-blue-500">
+                <div class="text-slate-500 text-[11px] font-bold uppercase tracking-wider mb-1">Total Dispatched</div>
+                <div id="stat_total" class="text-2xl font-black text-slate-900">0</div>
             </div>
-            <div class="card p-5">
-                <div class="flex justify-between items-center text-slate-400 text-xs font-bold mb-1">
-                    <span>LIVE ACCOUNTS</span><span>👤</span>
-                </div>
-                <div id="stat_live" class="text-3xl font-black text-slate-900">0/0</div>
-                <div class="text-xs text-slate-400 mt-1">Active sessions</div>
+            <div class="card p-5 border-l-4 border-l-emerald-500">
+                <div class="text-slate-500 text-[11px] font-bold uppercase tracking-wider mb-1">Live Accounts</div>
+                <div id="stat_live" class="text-2xl font-black text-slate-900">0/0</div>
             </div>
-            <div class="card p-5">
-                <div class="flex justify-between items-center text-slate-400 text-xs font-bold mb-1">
-                    <span>WATCHDOG SAVES</span><span>🛡️</span>
-                </div>
-                <div id="stat_wdt" class="text-3xl font-black text-slate-900">0</div>
-                <div class="text-xs text-slate-400 mt-1">Auto-recovered threads</div>
+            <div class="card p-5 border-l-4 border-l-amber-500">
+                <div class="text-slate-500 text-[11px] font-bold uppercase tracking-wider mb-1">Watchdog Saves</div>
+                <div id="stat_wdt" class="text-2xl font-black text-slate-900">0</div>
             </div>
-            <div class="card p-5">
-                <div class="flex justify-between items-center text-slate-400 text-xs font-bold mb-1">
-                    <span>DELAY</span><span>⏱️</span>
-                </div>
-                <div id="stat_delay" class="text-3xl font-black text-slate-900">10S</div>
-                <div class="text-xs text-slate-400 mt-1">Per-account interval</div>
+            <div class="card p-5 border-l-4 border-l-purple-500">
+                <div class="text-slate-500 text-[11px] font-bold uppercase tracking-wider mb-1">Delay</div>
+                <div id="stat_delay" class="text-2xl font-black text-slate-900">10S</div>
             </div>
         </div>
 
-        <!-- Sessions -->
-        <div class="card p-6">
-            <div class="flex items-center gap-3 mb-4">
-                <div class="w-8 h-8 rounded-lg bg-slate-100 flex items-center justify-center text-slate-600">🔒</div>
-                <div>
-                    <h2 class="font-bold text-slate-900">Sessions</h2>
-                    <p class="text-xs text-slate-500">Instagram session IDs</p>
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
+            <!-- Sessions -->
+            <div class="card p-6 flex flex-col">
+                <div class="flex items-center gap-2 mb-4">
+                    <svg class="w-5 h-5 text-slate-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4.354a4 4 0 110 5.292M15 21H3v-1a6 6 0 0112 0v1zm0 0h6v-1a6 6 0 00-9-5.197M13 7a4 4 0 11-8 0 4 4 0 018 0z"></path></svg>
+                    <h2 class="font-bold text-slate-900 text-sm uppercase tracking-wide">Active Sessions</h2>
                 </div>
+                <div class="flex gap-2 mb-4">
+                    <input type="text" id="session_input" class="input-field" placeholder="Paste sessionid...">
+                    <button onclick="addSession()" class="btn-primary flex-shrink-0">Add</button>
+                </div>
+                <div id="session_list" class="space-y-2 overflow-y-auto max-h-48 pr-1"></div>
             </div>
-            <div class="flex gap-2 mb-4">
-                <input type="text" id="session_input" class="input-field" placeholder="Paste sessionid...">
-                <button onclick="addSession()" class="btn-primary">Add</button>
-            </div>
-            <div id="session_list" class="space-y-2"></div>
-        </div>
 
-        <!-- Configuration -->
-        <div class="card p-6">
-            <div class="flex items-center gap-3 mb-4">
-                <div class="w-8 h-8 rounded-lg bg-slate-100 flex items-center justify-center text-slate-600">⚙️</div>
-                <div>
-                    <h2 class="font-bold text-slate-900">Configuration</h2>
-                    <p class="text-xs text-slate-500">Auto-saves on change</p>
+            <!-- Config -->
+            <div class="card p-6">
+                <div class="flex items-center gap-2 mb-4">
+                    <svg class="w-5 h-5 text-slate-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"></path><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"></path></svg>
+                    <h2 class="font-bold text-slate-900 text-sm uppercase tracking-wide">Configuration</h2>
                 </div>
-            </div>
-            <div class="space-y-4">
-                <div>
-                    <label class="block text-xs font-bold text-slate-500 mb-1">RESIDENTIAL PROXY URL</label>
-                    <input type="text" id="cfg_proxy" class="input-field" placeholder="http://user:pass@ip:port" onchange="saveConfig()">
-                </div>
-                <div>
-                    <div class="flex justify-between items-center mb-1">
-                        <label class="block text-xs font-bold text-slate-500">TARGET NAME</label>
-                        <span class="text-xs font-mono text-slate-400">{HATER}</span>
+                <div class="space-y-3">
+                    <div>
+                        <div class="flex justify-between items-center mb-1">
+                            <label class="block text-[11px] font-bold text-slate-500 uppercase tracking-wider">Proxy URL</label>
+                            <button onclick="testProxy()" class="text-[10px] font-bold text-blue-600 hover:text-blue-800 bg-blue-50 px-2 py-0.5 rounded transition">Test Proxy</button>
+                        </div>
+                        <input type="text" id="cfg_proxy" class="input-field" placeholder="Leave empty for no proxy" onchange="saveConfig()">
                     </div>
-                    <input type="text" id="cfg_target" class="input-field" placeholder="TEST" onchange="saveConfig()">
-                </div>
-                <div>
-                    <label class="block text-xs font-bold text-slate-500 mb-1">THREAD / GROUP CHAT LINK</label>
-                    <input type="text" id="cfg_gc" class="input-field" placeholder="https://www.instagram.com/direct/t/..." onchange="saveConfig()">
-                </div>
-                <div>
-                    <label class="block text-xs font-bold text-slate-500 mb-1">MESSAGE DELAY (SECONDS)</label>
-                    <input type="number" id="cfg_delay" class="input-field" min="1" onchange="saveConfig()">
+                    <div class="grid grid-cols-2 gap-3">
+                        <div>
+                            <label class="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1">Target Name</label>
+                            <input type="text" id="cfg_target" class="input-field" placeholder="TEST" onchange="saveConfig()">
+                        </div>
+                        <div>
+                            <label class="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1">Delay (Sec)</label>
+                            <input type="number" id="cfg_delay" class="input-field" min="1" onchange="saveConfig()">
+                        </div>
+                    </div>
+                    <div>
+                        <label class="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1">GC Link</label>
+                        <input type="text" id="cfg_gc" class="input-field" placeholder="https://www.instagram.com/direct/t/..." onchange="saveConfig()">
+                    </div>
                 </div>
             </div>
         </div>
@@ -424,42 +448,41 @@ HTML_TEMPLATE = """
         <!-- Payload Studio -->
         <div class="card p-6">
             <div class="flex justify-between items-center mb-4">
-                <div>
-                    <h2 class="font-bold text-slate-900 flex items-center gap-2">
-                        <span class="text-slate-400 text-lg">&lt;&gt;</span> Payload Studio
-                    </h2>
-                    <p class="text-xs text-slate-500">Edit or upload a .txt payload</p>
+                <div class="flex items-center gap-2">
+                    <svg class="w-5 h-5 text-slate-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 20l4-16m4 4l4 4-4 4M6 16l-4-4 4-4"></path></svg>
+                    <h2 class="font-bold text-slate-900 text-sm uppercase tracking-wide">Payload Studio</h2>
                 </div>
-                <button class="px-3 py-1.5 bg-slate-100 rounded-lg text-xs font-semibold hover:bg-slate-200">⬆️ Upload</button>
+                <div class="flex gap-2 items-center text-xs text-slate-500">
+                    <span class="px-2 py-0.5 border rounded-md bg-slate-50 font-mono text-[10px]">{hater}</span>
+                    <span class="px-2 py-0.5 border rounded-md bg-slate-50 font-mono text-[10px]">{e1}</span>
+                    <span id="char_count" class="ml-2 font-mono text-[10px] text-slate-400">0 chars</span>
+                </div>
             </div>
             
-            <div class="flex gap-2 items-center mb-2 text-xs text-slate-500">
-                <span>Variables:</span>
-                <span class="px-2 py-1 border rounded-md bg-white font-mono">{hater}</span>
-                <span class="px-2 py-1 border rounded-md bg-white font-mono">{e1}</span>
-                <button onclick="previewPayload()" class="ml-auto px-2 py-1 border rounded-md bg-white hover:bg-slate-50">Preview</button>
-                <span id="char_count" class="ml-2 font-mono">0 chars</span>
-            </div>
-
-            <textarea id="cfg_payload" class="input-field font-mono text-xs h-48 resize-y mb-4" oninput="updateCharCount()" onchange="saveConfig()"></textarea>
+            <textarea id="cfg_payload" class="input-field font-mono text-xs h-32 resize-y mb-3 bg-slate-900 text-slate-300 border-slate-700" oninput="updateCharCount()" onchange="saveConfig()"></textarea>
 
             <div class="flex justify-between items-center">
-                <button onclick="resetPayload()" class="px-4 py-2 border rounded-lg text-sm font-semibold hover:bg-slate-50">Reset Default</button>
-                <button onclick="saveConfig()" class="btn-primary">Save Payload</button>
+                <button onclick="previewPayload()" class="text-xs font-semibold text-slate-500 hover:text-slate-800 transition">Preview Payload</button>
+                <div class="flex gap-2">
+                    <button onclick="resetPayload()" class="px-4 py-2 border rounded-lg text-xs font-semibold hover:bg-slate-50 transition text-slate-600">Reset Default</button>
+                    <button onclick="saveConfig()" class="btn-primary">Save Payload</button>
+                </div>
             </div>
         </div>
 
         <!-- Dispatch Engine -->
-        <div class="card p-6 flex items-center justify-between">
-            <div class="flex items-center gap-3">
-                <div class="w-10 h-10 rounded-full bg-slate-100 flex items-center justify-center text-slate-600 text-xl">⚡</div>
+        <div class="card p-6 flex items-center justify-between bg-gradient-to-r from-white to-slate-50 border-slate-300">
+            <div class="flex items-center gap-4">
+                <div id="engine_icon_wrap" class="w-12 h-12 rounded-full bg-slate-100 flex items-center justify-center text-slate-400 transition-colors duration-300">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z"></path></svg>
+                </div>
                 <div>
-                    <h2 class="font-bold text-slate-900">Dispatch Engine</h2>
-                    <p class="text-xs text-slate-500">Threaded sender with 35s watchdog</p>
+                    <h2 class="font-bold text-slate-900 text-lg">Dispatch Engine</h2>
+                    <p class="text-xs text-slate-500 mt-0.5">Threaded sender with 35s watchdog.</p>
                 </div>
             </div>
-            <div class="flex items-center gap-3">
-                <span id="engine_status" class="text-xs font-bold text-slate-400 tracking-wider">STANDBY</span>
+            <div class="flex items-center gap-4">
+                <span id="engine_status" class="text-[11px] font-black text-slate-400 tracking-widest uppercase">Standby</span>
                 <label class="switch">
                     <input type="checkbox" id="engine_toggle" onchange="toggleEngine()">
                     <span class="slider"></span>
@@ -468,30 +491,53 @@ HTML_TEMPLATE = """
         </div>
 
         <!-- Live Logs -->
-        <div class="card p-0 overflow-hidden">
-            <div class="p-4 flex justify-between items-center border-b border-slate-100">
-                <div class="flex items-center gap-2 font-bold text-slate-900">
-                    <div class="w-2 h-2 rounded-full bg-emerald-400"></div> Live Logs
+        <div class="card overflow-hidden border-slate-300">
+            <div class="p-3 bg-slate-50 flex flex-wrap gap-2 justify-between items-center border-b border-slate-200">
+                <div class="flex items-center gap-2 font-bold text-slate-900 text-xs uppercase tracking-wide pl-2">
+                    <div class="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></div> Live Logs
                 </div>
-                <div class="flex gap-2 text-xs font-semibold">
-                    <button onclick="setFilter('All')" class="px-3 py-1 bg-slate-100 rounded-md" id="f_all">All</button>
-                    <button onclick="setFilter('OK')" class="px-3 py-1 text-slate-400 hover:text-slate-700" id="f_OK">OK</button>
-                    <button onclick="setFilter('WARN')" class="px-3 py-1 text-slate-400 hover:text-slate-700" id="f_WARN">Warn</button>
-                    <button onclick="setFilter('ERR')" class="px-3 py-1 text-slate-400 hover:text-slate-700" id="f_ERR">Err</button>
-                    <div class="w-px bg-slate-200 mx-1"></div>
-                    <button onclick="copyLogs()" class="px-3 py-1 border border-slate-200 rounded-md hover:bg-slate-50">Copy</button>
-                    <button onclick="clearLogs()" class="px-3 py-1 border border-slate-200 rounded-md hover:bg-slate-50">Clear</button>
+                <div class="flex gap-1 text-[11px] font-bold">
+                    <button onclick="setFilter('All')" class="px-3 py-1.5 bg-white border border-slate-200 shadow-sm rounded-md transition" id="f_all">All</button>
+                    <button onclick="setFilter('OK')" class="px-3 py-1.5 text-slate-500 hover:bg-white hover:border-slate-200 border border-transparent rounded-md transition" id="f_OK">OK</button>
+                    <button onclick="setFilter('WARN')" class="px-3 py-1.5 text-slate-500 hover:bg-white hover:border-slate-200 border border-transparent rounded-md transition" id="f_WARN">Warn</button>
+                    <button onclick="setFilter('ERR')" class="px-3 py-1.5 text-slate-500 hover:bg-white hover:border-slate-200 border border-transparent rounded-md transition" id="f_ERR">Err</button>
+                    <div class="w-px bg-slate-300 mx-1"></div>
+                    <button onclick="clearLogs()" class="px-3 py-1.5 border border-slate-200 bg-white rounded-md hover:bg-slate-100 shadow-sm text-slate-600 transition">Clear</button>
                 </div>
             </div>
-            <div id="log_container" class="p-4 space-y-2 h-64 overflow-y-auto bg-slate-50 text-xs font-mono"></div>
+            <div id="log_container" class="p-4 space-y-2 h-64 overflow-y-auto bg-[#0b1120] text-[11px] font-mono"></div>
         </div>
 
-        <div class="text-center text-xs text-slate-400 mt-8 pb-4">
-            © 2026 Rexi. <b>Anti-Ban</b> Terms
+        <div class="text-center text-[10px] font-semibold text-slate-400 uppercase tracking-widest mt-8 pb-4">
+            © 2026 Rexi. Anti-Ban Terms
         </div>
     </div>
 
     <script>
+        // Audio Engine (Web Audio API)
+        const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        function playClick() {
+            if (audioCtx.state === 'suspended') audioCtx.resume();
+            const osc = audioCtx.createOscillator();
+            const gain = audioCtx.createGain();
+            osc.type = 'sine';
+            osc.frequency.setValueAtTime(800, audioCtx.currentTime);
+            osc.frequency.exponentialRampToValueAtTime(300, audioCtx.currentTime + 0.05);
+            gain.gain.setValueAtTime(0.1, audioCtx.currentTime);
+            gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.05);
+            osc.connect(gain);
+            gain.connect(audioCtx.destination);
+            osc.start();
+            osc.stop(audioCtx.currentTime + 0.05);
+        }
+
+        // Global click listener for all buttons
+        document.addEventListener('click', (e) => {
+            if (e.target.tagName === 'BUTTON' || e.target.closest('button')) {
+                playClick();
+            }
+        });
+
         let allLogs = [];
         let currentFilter = 'All';
         const DEFAULT_PAYLOAD = `""" + DEFAULT_PAYLOAD.replace('`', '\\`') + """`;
@@ -506,10 +552,14 @@ HTML_TEMPLATE = """
             
             document.getElementById('engine_toggle').checked = data.running;
             const st = document.getElementById('engine_status');
+            const iconWrap = document.getElementById('engine_icon_wrap');
+            
             if(data.running) {
-                st.innerText = "ACTIVE"; st.className = "text-xs font-bold text-emerald-500 tracking-wider";
+                st.innerText = "Active"; st.className = "text-[11px] font-black text-emerald-500 tracking-widest uppercase";
+                iconWrap.className = "w-12 h-12 rounded-full bg-emerald-100 text-emerald-600 flex items-center justify-center transition-colors duration-300 shadow-[0_0_15px_rgba(16,185,129,0.3)]";
             } else {
-                st.innerText = "STANDBY"; st.className = "text-xs font-bold text-slate-400 tracking-wider";
+                st.innerText = "Standby"; st.className = "text-[11px] font-black text-slate-400 tracking-widest uppercase";
+                iconWrap.className = "w-12 h-12 rounded-full bg-slate-100 text-slate-400 flex items-center justify-center transition-colors duration-300";
             }
             
             if(document.activeElement !== document.getElementById('cfg_proxy')) document.getElementById('cfg_proxy').value = data.proxy;
@@ -525,15 +575,15 @@ HTML_TEMPLATE = """
             sList.innerHTML = '';
             for(const [uname, sData] of Object.entries(data.sessions)) {
                 sList.innerHTML += `
-                    <div class="flex items-center justify-between p-3 border border-slate-200 rounded-xl bg-white shadow-sm">
+                    <div class="flex items-center justify-between p-2.5 border border-slate-200 rounded-lg bg-slate-50 hover:bg-white transition-colors">
                         <div class="flex items-center gap-3">
-                            <div class="w-8 h-8 bg-emerald-100 text-emerald-700 font-bold rounded-lg flex items-center justify-center text-xs">RE</div>
+                            <div class="w-7 h-7 bg-emerald-100 text-emerald-700 font-black rounded flex items-center justify-center text-[10px] shadow-sm">RE</div>
                             <div>
-                                <div class="font-bold text-sm text-slate-800">@${uname}</div>
-                                <div class="text-xs text-slate-500">${sData.sent} sent • ${sData.wdt_saves} saves</div>
+                                <div class="font-bold text-xs text-slate-800">@${uname}</div>
+                                <div class="text-[10px] text-slate-500 font-mono">${sData.sent} sent • ${sData.wdt_saves} saves</div>
                             </div>
                         </div>
-                        <button onclick="removeSession('${uname}')" class="px-3 py-1.5 bg-red-50 text-red-600 text-xs font-bold rounded-lg hover:bg-red-100 transition">Remove</button>
+                        <button onclick="removeSession('${uname}')" class="px-2 py-1 bg-white border border-slate-200 text-slate-400 hover:text-red-500 hover:border-red-200 text-[10px] font-bold rounded shadow-sm transition-colors">Remove</button>
                     </div>`;
             }
             
@@ -547,17 +597,17 @@ HTML_TEMPLATE = """
             allLogs.forEach(log => {
                 if(currentFilter !== 'All' && log.type !== currentFilter) return;
                 
-                let badgeClass = "badge-ok";
-                if(log.type === 'ERR') badgeClass = "badge-err";
-                if(log.type === 'WARN') badgeClass = "badge-warn";
-                
-                let icon = log.type === 'ERR' ? '🔴' : (log.type === 'WARN' ? '⚠️' : '📨');
+                let color = "text-slate-400";
+                let prefix = "";
+                if(log.type === 'OK') { color = "text-emerald-400"; prefix = "✔"; }
+                if(log.type === 'WARN') { color = "text-amber-400"; prefix = "⚠"; }
+                if(log.type === 'ERR') { color = "text-red-400"; prefix = "✖"; }
                 
                 container.innerHTML += `
-                    <div class="flex gap-3 items-start">
-                        <span class="text-slate-400">${log.time}</span>
-                        <span class="badge ${badgeClass}">${log.type}</span>
-                        <span class="text-slate-700">${icon} ${log.msg}</span>
+                    <div class="log-entry flex gap-2 items-start py-0.5">
+                        <span class="text-slate-600 flex-shrink-0">[${log.time}]</span>
+                        <span class="${color} flex-shrink-0 font-bold">${prefix} ${log.type}</span>
+                        <span class="text-slate-300">${log.msg}</span>
                     </div>
                 `;
             });
@@ -567,8 +617,8 @@ HTML_TEMPLATE = """
             currentFilter = f;
             ['All', 'OK', 'WARN', 'ERR'].forEach(x => {
                 const btn = document.getElementById('f_' + x);
-                if(x === f) btn.className = "px-3 py-1 bg-slate-100 rounded-md";
-                else btn.className = "px-3 py-1 text-slate-400 hover:text-slate-700";
+                if(x === f) btn.className = "px-3 py-1.5 bg-white border border-slate-200 shadow-sm rounded-md transition";
+                else btn.className = "px-3 py-1.5 text-slate-500 hover:bg-white hover:border-slate-200 border border-transparent rounded-md transition";
             });
             renderLogs();
         }
@@ -588,6 +638,19 @@ HTML_TEMPLATE = """
             fetch('/api/save_config', {
                 method: 'POST', headers: {'Content-Type': 'application/json'},
                 body: JSON.stringify({proxy, target, gc_link: gc, delay, payload})
+            });
+        }
+
+        function testProxy() {
+            const proxy = document.getElementById('cfg_proxy').value;
+            if(!proxy) return alert('No proxy entered.');
+            alert('Testing proxy, please wait...');
+            fetch('/api/test_proxy', {
+                method: 'POST', headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({proxy: proxy})
+            }).then(r => r.json()).then(res => {
+                if(res.success) alert(res.msg);
+                else alert(res.error);
             });
         }
 
@@ -636,12 +699,6 @@ HTML_TEMPLATE = """
             const target = document.getElementById('cfg_target').value || '{hater}';
             const preview = text.replace(/{hater}/g, target).replace(/{e1}/g, '🎗️');
             alert(preview);
-        }
-
-        function copyLogs() {
-            const text = allLogs.map(l => `[${l.time}] [${l.type}] ${l.msg}`).join('\\n');
-            navigator.clipboard.writeText(text);
-            alert('Logs copied!');
         }
 
         function clearLogs() {
