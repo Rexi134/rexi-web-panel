@@ -11,7 +11,7 @@ app = Flask(__name__)
 app.secret_key = "REXI_SUPER_SECRET"
 
 # ─────────────────────── CONFIG & AUTH ───────────────────────
-ACCESS_KEY = "REXI_WEB_PANEL_SECRET"
+ACCESS_KEY = "Rexi_Master_Penal"
 SOCKET_POOL = 10 # 10 Sockets per account
 FAST_DELAY = 0.1 # 0.1s delay
 
