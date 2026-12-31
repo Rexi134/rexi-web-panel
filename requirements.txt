@@ -1,3 +1,3 @@
 flask
-instagrapi==3.0.20
+igrapiweb
 curl_cffi==0.16.3
