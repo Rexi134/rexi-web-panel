@@ -1,3 +1,4 @@
 flask
 igrapiweb
 curl_cffi==0.16.3
+instagrapi
