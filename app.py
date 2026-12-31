@@ -1,51 +1,39 @@
 #!/usr/bin/env python3
 import os, re, time, random, threading, hashlib, uuid
-import requests
 from flask import Flask, render_template_string, request, jsonify, session, redirect, url_for
-
-# ─────────────────────── IG BACKEND ───────────────────────
-# igrapiweb = web endpoints (less flagged than mobile). Falls back to
-# instagrapi only if igrapiweb isn't installed on the host.
-try:
-    from igrapiweb import Client
-    from igrapiweb.exceptions import (
-        ChallengeRequired, ClientError, FeedbackRequired,
-        LoginRequired, PleaseWaitFewMinutes, RateLimitError
-    )
-    IG_BACKEND = "igrapiweb"
-except ImportError:
-    from instagrapi import Client
-    from instagrapi.exceptions import (
-        ChallengeRequired, ClientError, FeedbackRequired,
-        LoginRequired, PleaseWaitFewMinutes, RateLimitError
-    )
-    IG_BACKEND = "instagrapi"
-
-print(f"[+] IG backend: {IG_BACKEND}", flush=True)
+from igrapiweb import make_ig_web_socket
 
 app = Flask(__name__)
 app.secret_key = "REXI_SUPER_SECRET"
 ACCESS_KEY = "Rexi_Master_Penal"
 
-DEFAULT_SOCKET_POOL = 5
+# ─────────────────────── CONFIG ───────────────────────
+SOCKETS_PER_GC   = 3
+SLOW_INTERVAL    = 8.0
+NC_INTERVAL      = 5.0
+NC_NAME          = "𝗥𝗘𝗫𝗜 𝗘𝗥𝗔 >> ꒰ ⚡ ꒱  <<"
+CONNECT_TIMEOUT  = 6.0
+FAIL_THRESHOLD   = 5
+COOLDOWN_BASE    = 3.0
+COOLDOWN_MAX     = 30.0
+
+USER_AGENTS = [
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+]
+
+CONNECT_MODES = [
+    {"dm_receive": "iris", "send": "graphql", "keep_alive": True},
+    {"dm_receive": "dgw",  "send": "graphql", "keep_alive": True},
+    {"dm_receive": "both", "send": "graphql", "keep_alive": False},
+    {"dm_receive": "dgw",  "send": "ws",      "keep_alive": False},
+]
+
+FLAG_EMOJIS = ["🎗️", "💀", "🔥", "😈", "⚠️", "☠️", "🩸", "⚡", "🕷️", "💢", "🌀", "💣", "🪓", "❄️", "🤬", "👹", "👺", "😡", "🤡", "👿", "🖤", "❤️‍🔥", "💔", "🗡️", "🔪", "⛓️", "🕸️", "🌑", "🌪️", "🌋", "💥", "☄️", "🌩️"]
 
 DEFAULT_PAYLOAD = """{hater} τεરί ɱλλ κλ Ʋɖτλ ßħΘȘɖλ {e1}
-
-
-
-
-
-
-
-{hater} τεરί ɱλλ κλ Ʋɖτλ ßħΘȘɖλ {e1}
-
-
-
-
-
-
-
-{hater} τεરί ɱλλ κλ Ʋɖτλ ßħΘȘɖλ {e1}
 
 
 
@@ -65,19 +53,17 @@ DEFAULT_PAYLOAD = """{hater} τεરί ɱλλ κλ Ʋɖτλ ßħΘȘɖλ {e1}
 
 DEFAULT_NC_PAYLOAD = "{hater} तेरी बहन की चूत || {e1} ||"
 
-FLAG_EMOJIS = ["🎗️", "💀", "🔥", "😈", "⚠️", "☠️", "🩸", "⚡", "🕷️", "💢", "🌀", "💣", "🪓", "❄️", "🤬", "👹", "👺", "😡", "🤡", "👿", "🖤", "❤️‍🔥", "💔", "🗡️", "🔪", "⛓️", "🕸️", "🌑", "🌪️", "🌋", "💥", "☄️", "🌩️"]
-
-DEVICES = [
-    ("Xiaomi", "M2101K6G", "sweet", 31, "12", 440, "1080x2260"),
-    ("samsung", "SM-A528B", "a52sxq", 33, "13", 420, "1080x2400"),
-    ("OnePlus", "LE2101", "oneplusrt", 31, "12", 480, "1080x2260"),
-    ("Google", "Pixel 6", "oriole", 33, "13", 420, "1080x2400"),
-    ("realme", "RMX3360", "ree6942", 31, "12", 440, "1080x2400"),
-    ("OPPO", "CPH2451", "OP5552L1", 33, "13", 450, "1080x2412"),
-]
+DEFAULT_SOCKET_CUSTOM = {
+    "enabled": False,
+    "dm_receive": "auto",
+    "send": "auto",
+    "keep_alive": "auto",
+    "user_agent": "",
+}
 
 user_states = {}
 
+# ─────────────────────── HELPERS ───────────────────────
 def login_required(f):
     from functools import wraps
     @wraps(f)
@@ -94,14 +80,17 @@ def get_state():
     if bid not in user_states:
         user_states[bid] = {
             "sessions": {},
-            "proxy": "",
+            "workers": [],
+            "nc_threads": [],
             "target": "",
             "gc_link": "",
             "thread_id": "",
-            "socket_pool": DEFAULT_SOCKET_POOL,
+            "socket_pool": SOCKETS_PER_GC,
             "payload": DEFAULT_PAYLOAD,
             "nc_payload": DEFAULT_NC_PAYLOAD,
+            "socket_custom": dict(DEFAULT_SOCKET_CUSTOM),
             "running": False,
+            "slowmode": False,
             "total_sent": 0,
             "wdt_saves": 0,
             "logs": [],
@@ -120,106 +109,371 @@ def obfuscate_text(text):
         chars.insert(random.randint(0, len(chars) - 1), random.choice(['\u200b', '\u200c', '\u200d', '\u2060']))
     return "".join(chars)
 
-def pick_proxy(st):
-    raw = (st.get("proxy") or "").strip()
-    if not raw:
-        return None
-    parts = [p.strip() for p in re.split(r"[,\n]+", raw) if p.strip()]
-    return random.choice(parts) if parts else None
+def build_message(payload, target, emoji):
+    raw = payload.replace("{hater}", target).replace("{e1}", emoji)
+    return obfuscate_text(raw)
 
-def build_client(sessionid, proxy=None):
-    cl = Client()
-    if proxy:
-        if not proxy.startswith("http"):
-            proxy = "http://" + proxy
+def sid_label(sid):
+    return sid[:14] + "…" + sid[-6:] if len(sid) > 22 else sid
+
+def extract_thread_id(url):
+    m = re.search(r"/direct/t/(\d+)", url or "")
+    if m:
+        return m.group(1)
+    m = re.search(r"threadid=(\d+)", url or "")
+    if m:
+        return m.group(1)
+    if (url or "").strip().isdigit() and len(url.strip()) >= 10:
+        return url.strip()
+    return ""
+
+def is_delivered(res):
+    if res is None:
+        return True
+    if not isinstance(res, dict):
+        return False
+    if res.get("ok") is True:
+        return True
+    if res.get("transport") == "ws":
+        return False
+    if res.get("ok") is False or res.get("error"):
+        return False
+    response = res.get("response")
+    if isinstance(response, dict):
+        if response.get("status") == "ok":
+            return True
+        data = response.get("data")
+        if isinstance(data, dict):
+            for _, v in list(data.items())[:10]:
+                if "message_id" in str(v):
+                    return True
+    return False
+
+def is_rename_ok(res):
+    if res is None or res is True:
+        return True
+    if not isinstance(res, dict):
+        return False
+    if res.get("ok") is True:
+        return True
+    if res.get("ok") is False or res.get("error"):
+        return False
+    return True
+
+def build_modes(custom_cfg):
+    """Return ordered list of connect modes. Custom mode first if enabled."""
+    if not custom_cfg or not custom_cfg.get("enabled"):
+        return list(CONNECT_MODES)
+
+    dm = custom_cfg.get("dm_receive", "auto")
+    send = custom_cfg.get("send", "auto")
+    ka = custom_cfg.get("keep_alive", "auto")
+
+    base = {"dm_receive": "iris", "send": "graphql", "keep_alive": True}
+    if dm in ("iris", "dgw", "both"):
+        base["dm_receive"] = dm
+    if send in ("graphql", "ws"):
+        base["send"] = send
+    if ka in ("true", "True", True):
+        base["keep_alive"] = True
+    elif ka in ("false", "False", False):
+        base["keep_alive"] = False
+
+    modes = [base]
+    for m in CONNECT_MODES:
+        if m != base:
+            modes.append(m)
+    return modes
+
+# ─────────────────────── SOCKET CONN ───────────────────────
+class SocketConn:
+    def __init__(self, sid, slot_idx, custom_cfg=None):
+        self.sid = sid
+        self.slot_idx = slot_idx
+        self.custom_cfg = custom_cfg or {}
+
+        h = hashlib.md5(f"{sid}:{slot_idx}".encode()).hexdigest()
+        self.ua = USER_AGENTS[int(h, 16) % len(USER_AGENTS)]
+
+        if self.custom_cfg.get("enabled"):
+            cua = (self.custom_cfg.get("user_agent") or "").strip()
+            if cua:
+                self.ua = cua
+
+        self.modes = build_modes(self.custom_cfg)
+        self.mode_idx = 0 if self.custom_cfg.get("enabled") else (slot_idx % len(self.modes))
+
+        self.sock = None
+        self.lock = threading.RLock()
+        self.alive = False
+        self.fail_count = 0
+        self.total_sent = 0
+        self.connecting = False
+
+    def connect(self):
+        if self.connecting:
+            return False
+        self.connecting = True
         try:
-            cl.set_proxy(proxy)
+            for attempt in range(len(self.modes)):
+                mode = self.modes[(self.mode_idx + attempt) % len(self.modes)]
+                try:
+                    self._safe_disconnect()
+                    self.sock = make_ig_web_socket(sessionid=self.sid, user_agent=self.ua)
+                    try:
+                        self.sock.connect(**mode)
+                    except Exception:
+                        self._safe_disconnect()
+                        continue
+                    for _ in range(15):
+                        if self._pipe_open():
+                            self.alive = True
+                            self.fail_count = 0
+                            self.mode_idx = (self.mode_idx + attempt) % len(self.modes)
+                            return True
+                        time.sleep(0.1)
+                    self._safe_disconnect()
+                except Exception:
+                    self._safe_disconnect()
+            self.alive = False
+            return False
+        finally:
+            self.connecting = False
+
+    def _pipe_open(self):
+        try:
+            h = self.sock.health() or {}
+            return bool(h.get("dgw_lightspeed") or h.get("edge_chat"))
         except Exception:
-            pass
-    # device fingerprint — helps on mobile backend, harmless on web
-    try:
-        rng = random.Random(hashlib.sha256((sessionid + str(uuid.uuid4())).encode()).hexdigest())
-        m, model, dev, av, ar, dpi, res = rng.choice(DEVICES)
-        cl.set_device({
-            "manufacturer": m, "model": model, "device": dev,
-            "android_version": av, "android_release": ar,
-            "dpi": f"{dpi}dpi", "resolution": res
-        })
-    except Exception:
-        pass
-    try:
-        cl.set_locale("en_US")
-    except Exception:
-        pass
-    return cl
+            return False
 
-# ─────────────── LOW-LEVEL SEND WRAPPERS ───────────────
-def do_send(cl, msg, thread_id):
-    """Send a message. Try direct_send first, then fall back if web fork differs."""
-    try:
-        return cl.direct_send(msg, thread_ids=[thread_id])
-    except AttributeError:
-        return cl.direct_send_text(msg, thread_ids=[thread_id])
-
-def do_nc(cl, thread_id, title):
-    """Update group title (NC). Try known names."""
-    try:
-        return cl.direct_thread_update_title(thread_id, title)
-    except AttributeError:
+    def send(self, thread_id, msg):
+        if not self.alive or not self.sock:
+            return False
         try:
-            return cl.direct_update_thread_title(thread_id, title)
-        except AttributeError:
-            return cl.private_request(f"direct_v2/threads/{thread_id}/update_title/", data={"title": title})
+            with self.lock:
+                res = self.sock.send_message(thread_id, {"text": msg})
+            if is_delivered(res):
+                self.fail_count = 0
+                self.total_sent += 1
+                return True
+            self.fail_count += 1
+            return False
+        except Exception:
+            self.fail_count += 1
+            return False
 
-# ─────────────── WORKER (zero-sleep, auto-rotate) ───────────────
-def worker_loop(st, uname, thread_idx, gen):
-    cl = None
+    def rename(self, thread_id, name):
+        if not self.alive or not self.sock:
+            return False
+        try:
+            with self.lock:
+                res = self.sock.rename_group(thread_id, name)
+            return is_rename_ok(res)
+        except Exception:
+            return False
 
-    def running():
-        cur = st["sessions"].get(uname)
-        return bool(st["running"] and cur and cur.get("generation") == gen)
-
-    while running():
-        if cl is None:
+    def _safe_disconnect(self):
+        if self.sock:
             try:
-                cl = build_client(st["sessions"][uname]["sid"], pick_proxy(st))
-                cl.login_by_sessionid(st["sessions"][uname]["sid"])
-                st["sessions"][uname]["last_activity"] = time.time()
-            except Exception as e:
-                add_log(st, f"[S{thread_idx}] @{uname} connect: {str(e)[:60]}", "ERR")
-                # NO LOGOUT — just drop the client and retry from the same sessionid.
-                # logging out invalidates the cookie and kills 24/7.
-                cl = None
-                time.sleep(0.05)
+                self.sock.disconnect()
+            except Exception:
+                pass
+            self.sock = None
+
+    def disconnect(self):
+        self.alive = False
+        self._safe_disconnect()
+
+# ─────────────────────── FAST WORKER ───────────────────────
+class FastWorker(threading.Thread):
+    def __init__(self, st, sid, slot_idx, gen):
+        super().__init__(daemon=True, name=f"fast{slot_idx}")
+        self.st = st
+        self.sid = sid
+        self.gen = gen
+        self.sc = SocketConn(sid, slot_idx, st.get("socket_custom"))
+        self.running = True
+        self.emoji_offset = random.randint(0, len(FLAG_EMOJIS) - 1)
+        self.next_retry = 0.0
+        self.cooldown = COOLDOWN_BASE
+
+    def _running(self):
+        s = self.st["sessions"].get(self.sid)
+        return bool(self.running and self.st["running"] and s and s.get("generation") == self.gen and not self.st["slowmode"])
+
+    def run(self):
+        time.sleep(random.uniform(0.02, 0.15))
+        if not self.sc.connect():
+            self.next_retry = time.time() + self.cooldown
+        while self._running():
+            tid = self.st.get("thread_id")
+            if not self.sc.alive:
+                now = time.time()
+                if now >= self.next_retry:
+                    if self.sc.connect():
+                        self.cooldown = COOLDOWN_BASE
+                        self.st["wdt_saves"] += 1
+                    else:
+                        self.cooldown = min(COOLDOWN_MAX, self.cooldown * 2)
+                        self.next_retry = time.time() + self.cooldown
+                time.sleep(0.15)
                 continue
 
-        try:
-            emoji = random.choice(FLAG_EMOJIS)
-            raw = st["payload"].replace("{hater}", st["target"]).replace("{e1}", emoji)
-            msg = obfuscate_text(raw)
+            emoji = FLAG_EMOJIS[self.emoji_offset % len(FLAG_EMOJIS)]
+            self.emoji_offset += 1
+            msg = build_message(self.st["payload"], self.st["target"], emoji)
 
-            if random.random() < 0.04 and st.get("nc_payload"):
-                nc_e = random.choice(FLAG_EMOJIS)
-                nc = st["nc_payload"].replace("{hater}", st["target"]).replace("{e1}", nc_e)
-                nc = (nc[:240] + "\u200b" * random.randint(2, 6))[:255]
-                do_nc(cl, int(st["thread_id"]), nc)
+            ok = self.sc.send(tid, msg)
+            if ok:
+                self.st["total_sent"] += 1
+                s = self.st["sessions"].get(self.sid)
+                if s:
+                    s["sent"] += 1
+                    s["last_activity"] = time.time()
             else:
-                do_send(cl, msg, int(st["thread_id"]))
+                if self.sc.fail_count >= FAIL_THRESHOLD:
+                    self.sc.alive = False
+                    add_log(self.st, f"@{sid_label(self.sid)} socket dropped — reconnecting", "WARN")
 
-            st["sessions"][uname]["sent"] += 1
-            st["sessions"][uname]["last_activity"] = time.time()
-            st["total_sent"] += 1
+            time.sleep(random.uniform(0.0, 0.03))
 
-        except Exception as e:
-            add_log(st, f"[S{thread_idx}] @{uname}: {str(e)[:60]}", "WARN")
-            # Rebuild from sessionid — do NOT logout. Cookie stays valid.
-            cl = None
-            time.sleep(0.05)
+        self.sc.disconnect()
 
-def run_fortress(st, uname, gen):
-    pool = max(1, min(10, int(st.get("socket_pool", DEFAULT_SOCKET_POOL))))
-    for i in range(pool):
-        threading.Thread(target=worker_loop, args=(st, uname, i, gen), daemon=True).start()
+# ─────────────────────── SLOW WORKER ───────────────────────
+class SlowWorker(threading.Thread):
+    def __init__(self, st, sid, gen):
+        super().__init__(daemon=True, name="slow")
+        self.st = st
+        self.sid = sid
+        self.gen = gen
+        self.sc = SocketConn(sid, 777, st.get("socket_custom"))
+        self.running = True
+        self.emoji_offset = random.randint(0, len(FLAG_EMOJIS) - 1)
+        self.next_retry = 0.0
+        self.cooldown = COOLDOWN_BASE
+
+    def _running(self):
+        s = self.st["sessions"].get(self.sid)
+        return bool(self.running and self.st["running"] and s and s.get("generation") == self.gen and self.st["slowmode"])
+
+    def _sleep_checked(self, seconds):
+        end = time.time() + seconds
+        while time.time() < end and self._running():
+            time.sleep(0.2)
+
+    def run(self):
+        time.sleep(0.5)
+        if not self.sc.connect():
+            self.next_retry = time.time() + self.cooldown
+
+        while self._running():
+            tid = self.st.get("thread_id")
+            if not self.sc.alive:
+                now = time.time()
+                if now >= self.next_retry:
+                    if self.sc.connect():
+                        self.cooldown = COOLDOWN_BASE
+                        add_log(self.st, f"@{sid_label(self.sid)} slow socket connected", "OK")
+                    else:
+                        self.cooldown = min(COOLDOWN_MAX, self.cooldown * 2)
+                        self.next_retry = time.time() + self.cooldown
+                time.sleep(0.25)
+                continue
+
+            emoji = FLAG_EMOJIS[self.emoji_offset % len(FLAG_EMOJIS)]
+            self.emoji_offset += 1
+            msg = build_message(self.st["payload"], self.st["target"], emoji)
+
+            ok = self.sc.send(tid, msg)
+            if ok:
+                self.st["total_sent"] += 1
+                s = self.st["sessions"].get(self.sid)
+                if s:
+                    s["sent"] += 1
+                    s["last_activity"] = time.time()
+                add_log(self.st, f"[slow] @{sid_label(self.sid)} sent 1 msg", "OK")
+            else:
+                add_log(self.st, f"[slow] @{sid_label(self.sid)} send failed", "WARN")
+                if self.sc.fail_count >= FAIL_THRESHOLD:
+                    self.sc.alive = False
+
+            self._sleep_checked(SLOW_INTERVAL)
+
+        self.sc.disconnect()
+
+# ─────────────────────── NC THREAD ───────────────────────
+class NCThread(threading.Thread):
+    def __init__(self, st, sid, gen):
+        super().__init__(daemon=True, name="nc")
+        self.st = st
+        self.sid = sid
+        self.gen = gen
+        self.sc = SocketConn(sid, 999, st.get("socket_custom"))
+        self.running = True
+        self.next_retry = 0.0
+        self.cooldown = COOLDOWN_BASE
+
+    def _running(self):
+        s = self.st["sessions"].get(self.sid)
+        return bool(self.running and self.st["running"] and s and s.get("generation") == self.gen)
+
+    def run(self):
+        time.sleep(1.0)
+        if not self.sc.connect():
+            self.next_retry = time.time() + self.cooldown
+
+        while self._running():
+            tid = self.st.get("thread_id")
+            if not self.sc.alive:
+                now = time.time()
+                if now >= self.next_retry:
+                    if self.sc.connect():
+                        self.cooldown = COOLDOWN_BASE
+                        add_log(self.st, f"@{sid_label(self.sid)} nc socket connected", "OK")
+                    else:
+                        self.cooldown = min(COOLDOWN_MAX, self.cooldown * 2)
+                        self.next_retry = time.time() + self.cooldown
+                time.sleep(0.25)
+                continue
+
+            nc = (self.st.get("nc_payload") or DEFAULT_NC_PAYLOAD)
+            nc = nc.replace("{hater}", self.st["target"]).replace("{e1}", random.choice(FLAG_EMOJIS))
+            nc = (nc[:240] + "\u200b" * random.randint(2, 6))[:255]
+            if self.sc.rename(tid, nc):
+                add_log(self.st, f"@{sid_label(self.sid)} NC renamed", "OK")
+            else:
+                add_log(self.st, f"@{sid_label(self.sid)} NC failed", "WARN")
+
+            end = time.time() + NC_INTERVAL
+            while time.time() < end and self._running():
+                time.sleep(0.2)
+
+        self.sc.disconnect()
+
+# ─────────────────────── SPAWN / WATCHDOG ───────────────────────
+def spawn_workers(st, sid):
+    s = st["sessions"][sid]
+    s["generation"] = s.get("generation", 0) + 1
+    gen = s["generation"]
+    st["workers"] = [w for w in st.get("workers", []) if w.is_alive()]
+
+    if st["slowmode"]:
+        w = SlowWorker(st, sid, gen)
+        w.start()
+        st["workers"].append(w)
+        add_log(st, f"@{sid_label(sid)} slow worker spawned (1 msg/{int(SLOW_INTERVAL)}s)", "OK")
+    else:
+        pool = max(1, min(10, int(st.get("socket_pool", SOCKETS_PER_GC))))
+        for i in range(pool):
+            w = FastWorker(st, sid, i, gen)
+            w.start()
+            st["workers"].append(w)
+        add_log(st, f"@{sid_label(sid)} {pool} fast sockets spawned", "OK")
+
+    nc = NCThread(st, sid, gen)
+    nc.start()
+    st["nc_threads"].append(nc)
 
 def watchdog_loop(st):
     while st["running"]:
@@ -227,16 +481,15 @@ def watchdog_loop(st):
         if not st["running"]:
             break
         now = time.time()
-        for uname, s in list(st["sessions"].items()):
+        for sid, s in list(st["sessions"].items()):
             if now - s.get("last_activity", now) > 30:
                 s["wdt_saves"] += 1
                 st["wdt_saves"] += 1
-                s["generation"] = s.get("generation", 0) + 1
                 s["last_activity"] = now
-                add_log(st, f"🐕 Watchdog: @{uname} restarted", "WARN")
-                run_fortress(st, uname, s["generation"])
+                add_log(st, f"🐕 Watchdog: @{sid_label(sid)} restart", "WARN")
+                spawn_workers(st, sid)
 
-# ─────────────── ROUTES ───────────────
+# ─────────────────────── ROUTES ───────────────────────
 @app.route('/login', methods=['GET', 'POST'])
 def login():
     if request.method == 'POST':
@@ -261,56 +514,62 @@ def index():
 @login_required
 def api_state():
     st = get_state()
-    safe = {k: {"sent": v["sent"], "wdt_saves": v["wdt_saves"]} for k, v in st["sessions"].items()}
+    safe = {sid: {"sent": v["sent"], "wdt_saves": v["wdt_saves"]} for sid, v in st["sessions"].items()}
+    alive_sockets = sum(1 for w in st.get("workers", []) if getattr(w, "sc", None) and w.sc.alive)
     return jsonify({
         "sessions": safe,
-        "proxy": st["proxy"],
         "target": st["target"],
         "gc_link": st["gc_link"],
         "socket_pool": st["socket_pool"],
         "payload": st["payload"],
         "nc_payload": st["nc_payload"],
+        "socket_custom": st.get("socket_custom", DEFAULT_SOCKET_CUSTOM),
         "running": st["running"],
+        "slowmode": st["slowmode"],
         "total_sent": st["total_sent"],
         "wdt_saves": st["wdt_saves"],
+        "sockets_alive": alive_sockets,
         "logs": st["logs"],
-        "backend": IG_BACKEND,
     })
 
 @app.route('/api/add_session', methods=['POST'])
 @login_required
 def api_add_session():
     st = get_state()
-    sid = request.json.get("session_id", "").strip()
-    if not sid:
+    raw = request.json.get("session_id", "").strip()
+    if not raw:
         return jsonify({"success": False, "error": "Empty session"})
     try:
-        cl = build_client(sid, pick_proxy(st))
-        cl.login_by_sessionid(sid)
-        uname = cl.account_info().username
-        if uname in st["sessions"]:
-            return jsonify({"success": False, "error": "Already added"})
-        st["sessions"][uname] = {
-            "client": cl,
-            "sid": sid,
-            "sent": 0,
-            "wdt_saves": 0,
-            "last_activity": time.time(),
-            "generation": 0,
-        }
-        add_log(st, f"Session @{uname} added ({IG_BACKEND})", "OK")
-        return jsonify({"success": True})
+        sock = make_ig_web_socket(sessionid=raw, user_agent=USER_AGENTS[0])
+        health = sock.session_health()
+        try:
+            sock.disconnect()
+        except Exception:
+            pass
+        if not isinstance(health, dict):
+            return jsonify({"success": False, "error": "Invalid response from IG"})
+        if health.get("logged_out"):
+            return jsonify({"success": False, "error": "Session logged out"})
+        if health.get("web") == "walled":
+            return jsonify({"success": False, "error": "Session walled/blocked"})
     except Exception as e:
-        return jsonify({"success": False, "error": str(e)[:80]})
+        return jsonify({"success": False, "error": f"validate failed: {str(e)[:70]}"})
+
+    if raw in st["sessions"]:
+        return jsonify({"success": False, "error": "Already added"})
+    st["sessions"][raw] = {"sid": raw, "sent": 0, "wdt_saves": 0, "last_activity": time.time(), "generation": 0}
+    add_log(st, f"Session {sid_label(raw)} added (igrapiweb)", "OK")
+    return jsonify({"success": True})
 
 @app.route('/api/remove_session', methods=['POST'])
 @login_required
 def api_remove_session():
     st = get_state()
-    u = request.json.get("username")
-    if u in st["sessions"]:
-        del st["sessions"][u]
-        add_log(st, f"Removed @{u}", "WARN")
+    sid = request.json.get("sid")
+    if sid in st["sessions"]:
+        st["sessions"][sid]["generation"] = -1
+        del st["sessions"][sid]
+        add_log(st, f"Removed {sid_label(sid)}", "WARN")
     return jsonify({"success": True})
 
 @app.route('/api/save_config', methods=['POST'])
@@ -318,14 +577,37 @@ def api_remove_session():
 def api_save_config():
     st = get_state()
     d = request.json
-    st["proxy"] = d.get("proxy", "")
     st["target"] = d.get("target", "")
     st["gc_link"] = d.get("gc_link", "")
     st["payload"] = d.get("payload", DEFAULT_PAYLOAD)
     st["nc_payload"] = d.get("nc_payload", DEFAULT_NC_PAYLOAD)
-    st["socket_pool"] = max(1, min(10, int(d.get("socket_pool", DEFAULT_SOCKET_POOL))))
-    m = re.search(r"(\d{15,})", st["gc_link"])
-    st["thread_id"] = m.group(1) if m else ""
+    st["socket_pool"] = max(1, min(10, int(d.get("socket_pool", SOCKETS_PER_GC))))
+    st["thread_id"] = extract_thread_id(st["gc_link"])
+    return jsonify({"success": True})
+
+@app.route('/api/save_socket', methods=['POST'])
+@login_required
+def api_save_socket():
+    st = get_state()
+    d = request.json
+    sc = st.get("socket_custom", dict(DEFAULT_SOCKET_CUSTOM))
+    sc["enabled"] = bool(d.get("enabled"))
+    sc["dm_receive"] = d.get("dm_receive", "auto")
+    sc["send"] = d.get("send", "auto")
+    sc["keep_alive"] = d.get("keep_alive", "auto")
+    sc["user_agent"] = (d.get("user_agent") or "").strip()
+    st["socket_custom"] = sc
+
+    if sc["enabled"]:
+        add_log(st, f"Custom socket ON — dm={sc['dm_receive']} send={sc['send']} ka={sc['keep_alive']}", "OK")
+    else:
+        add_log(st, "Custom socket OFF — using default rotation", "WARN")
+
+    if st["running"]:
+        for sid in list(st["sessions"].keys()):
+            st["sessions"][sid]["last_activity"] = time.time()
+            spawn_workers(st, sid)
+
     return jsonify({"success": True})
 
 @app.route('/api/toggle', methods=['POST'])
@@ -336,17 +618,29 @@ def api_toggle():
         if not st["sessions"]:
             return jsonify({"success": False, "error": "No sessions"})
         if not st["target"] or not st["thread_id"]:
-            return jsonify({"success": False, "error": "Missing config"})
+            return jsonify({"success": False, "error": "Missing target/gc"})
         st["running"] = True
-        add_log(st, f"ENGINE ON — {st['socket_pool']} sockets/acc · backend={IG_BACKEND}", "OK")
+        mode = "SLOW (1 msg/8s)" if st["slowmode"] else f"FAST ({st['socket_pool']} sockets/gc)"
+        add_log(st, f"ENGINE ON — {mode}", "OK")
         threading.Thread(target=watchdog_loop, args=(st,), daemon=True).start()
-        for uname, s in st["sessions"].items():
-            s["generation"] = s.get("generation", 0) + 1
-            s["last_activity"] = time.time()
-            run_fortress(st, uname, s["generation"])
+        for sid in list(st["sessions"].keys()):
+            st["sessions"][sid]["last_activity"] = time.time()
+            spawn_workers(st, sid)
     else:
         st["running"] = False
         add_log(st, "ENGINE OFF", "ERR")
+    return jsonify({"success": True})
+
+@app.route('/api/slowmode', methods=['POST'])
+@login_required
+def api_slowmode():
+    st = get_state()
+    st["slowmode"] = bool(request.json.get("slowmode"))
+    add_log(st, f"SLOW MODE {'ON' if st['slowmode'] else 'OFF'}", "OK")
+    if st["running"]:
+        for sid in list(st["sessions"].keys()):
+            st["sessions"][sid]["last_activity"] = time.time()
+            spawn_workers(st, sid)
     return jsonify({"success": True})
 
 @app.route('/api/clear_logs', methods=['POST'])
@@ -355,7 +649,7 @@ def api_clear_logs():
     get_state()["logs"] = []
     return jsonify({"success": True})
 
-# ─────────────── TEMPLATES (unchanged) ───────────────
+# ─────────────────────── TEMPLATES ───────────────────────
 LOGIN_TEMPLATE = """
 <!DOCTYPE html>
 <html lang="en"><head>
@@ -513,6 +807,7 @@ body{background:#0d1117;color:#c9d1d9}
 .field{width:100%;background:#0d1117;border:1px solid #30363d;border-radius:8px;padding:9px 12px;color:#c9d1d9;font-size:12px;font-family:'JetBrains Mono',monospace;transition:all .15s}
 .field:focus{outline:none;border-color:#58a6ff;box-shadow:0 0 0 3px rgba(88,166,255,.12)}
 .field::placeholder{color:#484f58}
+select.field option{background:#161b22;color:#c9d1d9}
 .btn{background:#238636;color:#fff;padding:9px 18px;border-radius:8px;font-weight:600;font-size:12px;transition:all .12s;border:1px solid #2ea043}
 .btn:hover{background:#2ea043}
 .btn:active{transform:scale(.97)}
@@ -528,6 +823,8 @@ input:checked + .slider:before{transform:translateX(24px);background:#fff}
 @keyframes pulse{0%{box-shadow:0 0 0 0 rgba(63,185,80,.7)}70%{box-shadow:0 0 0 8px rgba(63,185,80,0)}100%{box-shadow:0 0 0 0 rgba(63,185,80,0)}}
 .pulse-dot-red{width:6px;height:6px;border-radius:50%;background:#f85149;animation:pulse-red 1.5s infinite}
 @keyframes pulse-red{0%{box-shadow:0 0 0 0 rgba(248,81,73,.7)}70%{box-shadow:0 0 0 8px rgba(248,81,73,0)}100%{box-shadow:0 0 0 0 rgba(248,81,73,0)}}
+.pulse-dot-amber{width:6px;height:6px;border-radius:50%;background:#d29922;box-shadow:0 0 0 0 rgba(210,153,34,.7);animation:pulse-amber 2s infinite}
+@keyframes pulse-amber{0%{box-shadow:0 0 0 0 rgba(210,153,34,.7)}70%{box-shadow:0 0 0 8px rgba(210,153,34,0)}100%{box-shadow:0 0 0 0 rgba(210,153,34,0)}}
 ::-webkit-scrollbar{width:6px}
 ::-webkit-scrollbar-track{background:#0d1117}
 ::-webkit-scrollbar-thumb{background:#30363d;border-radius:3px}
@@ -549,7 +846,7 @@ input:checked + .slider:before{transform:translateX(24px);background:#fff}
       </div>
       <div>
         <div class="text-white font-semibold text-lg leading-tight">REXI Panel</div>
-        <div class="text-[#7d8590] text-xs font-mono" id="backend_label">Instagram Engine · v6</div>
+        <div class="text-[#7d8590] text-xs font-mono">igrapiweb sockets · custom socket · v8</div>
       </div>
     </div>
     <a href="/logout" class="btn-secondary">Sign Out</a>
@@ -569,8 +866,8 @@ input:checked + .slider:before{transform:translateX(24px);background:#fff}
       <div id="stat_wdt" class="text-3xl font-bold text-white">0</div>
     </div>
     <div class="card p-5">
-      <div class="text-[#7d8590] text-[10px] font-mono uppercase tracking-wider mb-2">Sockets</div>
-      <div id="stat_sockets" class="text-3xl font-bold text-white">—</div>
+      <div class="text-[#7d8590] text-[10px] font-mono uppercase tracking-wider mb-2">Live Sockets</div>
+      <div id="stat_sockets" class="text-3xl font-bold text-white">0</div>
     </div>
   </div>
 
@@ -599,17 +896,13 @@ input:checked + .slider:before{transform:translateX(24px);background:#fff}
         <h2 class="text-white text-sm font-semibold">Engine Config</h2>
       </div>
       <div class="space-y-3">
-        <div>
-          <label class="block text-[10px] font-mono text-[#7d8590] mb-1">PROXY POOL (comma or newline)</label>
-          <input id="cfg_proxy" class="field" placeholder="http://user:pass@ip:port,..." onchange="saveConfig()">
-        </div>
         <div class="grid grid-cols-2 gap-3">
           <div>
             <label class="block text-[10px] font-mono text-[#7d8590] mb-1">TARGET</label>
             <input id="cfg_target" class="field" placeholder="TEST" onchange="saveConfig()">
           </div>
           <div>
-            <label class="block text-[10px] font-mono text-[#7d8590] mb-1">SOCKETS/ACC</label>
+            <label class="block text-[10px] font-mono text-[#7d8590] mb-1">SOCKETS/GC</label>
             <input id="cfg_sockets" type="number" min="1" max="10" class="field" onchange="saveConfig()">
           </div>
         </div>
@@ -618,6 +911,60 @@ input:checked + .slider:before{transform:translateX(24px);background:#fff}
           <input id="cfg_gc" class="field" placeholder="https://instagram.com/direct/t/..." onchange="saveConfig()">
         </div>
       </div>
+    </div>
+  </div>
+
+  <!-- CUSTOM SOCKET CARD -->
+  <div class="card p-6">
+    <div class="flex items-center justify-between mb-5">
+      <div class="flex items-center gap-2">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#58a6ff" stroke-width="2">
+          <path d="M5 12h14"/><path d="M12 5l7 7-7 7"/>
+        </svg>
+        <h2 class="text-white text-sm font-semibold">Custom Socket</h2>
+      </div>
+      <div class="flex items-center gap-3">
+        <span id="csock_status" class="text-xs font-mono text-[#7d8590]">OFF</span>
+        <label class="switch"><input type="checkbox" id="csock_enabled" onchange="saveSocket()"><span class="slider"></span></label>
+      </div>
+    </div>
+
+    <div class="grid grid-cols-1 md:grid-cols-3 gap-4 mb-4">
+      <div>
+        <label class="block text-[10px] font-mono text-[#7d8590] mb-1">DM RECEIVE</label>
+        <select id="csock_dm" class="field" onchange="saveSocket()">
+          <option value="auto">auto (default rotation)</option>
+          <option value="iris">iris</option>
+          <option value="dgw">dgw</option>
+          <option value="both">both</option>
+        </select>
+      </div>
+      <div>
+        <label class="block text-[10px] font-mono text-[#7d8590] mb-1">SEND MODE</label>
+        <select id="csock_send" class="field" onchange="saveSocket()">
+          <option value="auto">auto (default rotation)</option>
+          <option value="graphql">graphql</option>
+          <option value="ws">ws</option>
+        </select>
+      </div>
+      <div>
+        <label class="block text-[10px] font-mono text-[#7d8590] mb-1">KEEP ALIVE</label>
+        <select id="csock_ka" class="field" onchange="saveSocket()">
+          <option value="auto">auto (default rotation)</option>
+          <option value="true">true</option>
+          <option value="false">false</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="mb-4">
+      <label class="block text-[10px] font-mono text-[#7d8590] mb-1">CUSTOM USER-AGENT (optional)</label>
+      <input id="csock_ua" class="field" placeholder="Leave empty to use random UA" onchange="saveSocket()">
+    </div>
+
+    <div class="flex justify-between items-center">
+      <div class="text-xs font-mono text-[#7d8590]">custom mode tried first · falls back to default rotation on failure</div>
+      <button onclick="saveSocket()" class="btn">Save Socket</button>
     </div>
   </div>
 
@@ -649,12 +996,26 @@ input:checked + .slider:before{transform:translateX(24px);background:#fff}
       <div id="engine_dot" class="pulse-dot"></div>
       <div>
         <div class="text-white font-semibold text-base">Dispatch Engine</div>
-        <div class="text-xs text-[#7d8590] font-mono mt-0.5">Rotates device+proxy on every error · no sleeps · no stops</div>
+        <div class="text-xs text-[#7d8590] font-mono mt-0.5">igrapiweb sockets · NC every 5s · zero sleep fast mode</div>
       </div>
     </div>
     <div class="flex items-center gap-4">
       <span id="engine_status" class="text-sm font-semibold text-[#7d8590] font-mono">STANDBY</span>
       <label class="switch"><input type="checkbox" id="engine_toggle" onchange="toggleEngine()"><span class="slider"></span></label>
+    </div>
+  </div>
+
+  <div class="card p-6 flex items-center justify-between">
+    <div class="flex items-center gap-3">
+      <div id="slow_dot" class="pulse-dot-amber"></div>
+      <div>
+        <div class="text-white font-semibold text-base">Slow Mode</div>
+        <div class="text-xs text-[#7d8590] font-mono mt-0.5">1 msg / 8s · single socket · gentler pacing</div>
+      </div>
+    </div>
+    <div class="flex items-center gap-4">
+      <span id="slow_status" class="text-sm font-semibold text-[#7d8590] font-mono">OFF</span>
+      <label class="switch"><input type="checkbox" id="slow_toggle" onchange="toggleSlow()"><span class="slider"></span></label>
     </div>
   </div>
 
@@ -671,9 +1032,7 @@ input:checked + .slider:before{transform:translateX(24px);background:#fff}
 
 <script>
 const $ = id => document.getElementById(id);
-let allLogs = [];
 
-// Fast snappy click sound
 let _ac = null;
 function playClick(freq = 1500) {
   try {
@@ -701,17 +1060,28 @@ document.addEventListener('keydown', e => {
 function updateUI(d) {
   $('stat_total').innerText = d.total_sent;
   $('stat_wdt').innerText = d.wdt_saves;
-  $('stat_sockets').innerText = d.socket_pool;
+  $('stat_sockets').innerText = d.sockets_alive;
   $('stat_live').innerText = Object.keys(d.sessions).length;
-
-  if (d.backend) $('backend_label').innerText = 'Instagram Engine · ' + d.backend;
 
   $('engine_toggle').checked = !!d.running;
   $('engine_status').innerText = d.running ? 'ACTIVE' : 'STANDBY';
   $('engine_status').className = 'text-sm font-semibold font-mono ' + (d.running ? 'text-[#3fb950]' : 'text-[#7d8590]');
   $('engine_dot').className = d.running ? 'pulse-dot' : 'pulse-dot-red';
 
-  if (document.activeElement !== $('cfg_proxy')) $('cfg_proxy').value = d.proxy || '';
+  $('slow_toggle').checked = !!d.slowmode;
+  $('slow_status').innerText = d.slowmode ? 'ON' : 'OFF';
+  $('slow_status').className = 'text-sm font-semibold font-mono ' + (d.slowmode ? 'text-[#d29922]' : 'text-[#7d8590]');
+  $('slow_dot').className = d.slowmode ? 'pulse-dot-amber' : 'pulse-dot';
+
+  const sc = d.socket_custom || {};
+  $('csock_enabled').checked = !!sc.enabled;
+  $('csock_status').innerText = sc.enabled ? 'ON' : 'OFF';
+  $('csock_status').className = 'text-xs font-mono ' + (sc.enabled ? 'text-[#3fb950]' : 'text-[#7d8590]');
+  if (document.activeElement !== $('csock_dm')) $('csock_dm').value = sc.dm_receive || 'auto';
+  if (document.activeElement !== $('csock_send')) $('csock_send').value = sc.send || 'auto';
+  if (document.activeElement !== $('csock_ka')) $('csock_ka').value = sc.keep_alive || 'auto';
+  if (document.activeElement !== $('csock_ua')) $('csock_ua').value = sc.user_agent || '';
+
   if (document.activeElement !== $('cfg_target')) $('cfg_target').value = d.target || '';
   if (document.activeElement !== $('cfg_gc')) $('cfg_gc').value = d.gc_link || '';
   if (document.activeElement !== $('cfg_payload')) $('cfg_payload').value = d.payload || '';
@@ -720,14 +1090,15 @@ function updateUI(d) {
 
   const list = $('session_list');
   list.innerHTML = '';
-  for (const [u, s] of Object.entries(d.sessions)) {
+  for (const [sid, s] of Object.entries(d.sessions)) {
+    const label = sid.length > 22 ? sid.slice(0,14) + '…' + sid.slice(-6) : sid;
     list.innerHTML += `
       <div class="flex justify-between items-center px-3 py-2 bg-[#0d1117] border border-[#30363d] rounded-lg">
-        <div>
-          <div class="text-[#58a6ff] text-xs font-semibold font-mono">@${u}</div>
+        <div class="min-w-0">
+          <div class="text-[#58a6ff] text-xs font-semibold font-mono truncate">${label}</div>
           <div class="text-[10px] text-[#7d8590] font-mono mt-0.5">${s.sent} sent · ${s.wdt_saves} revivals</div>
         </div>
-        <button onclick="removeSession('${u}')" class="text-[#7d8590] hover:text-[#f85149] text-lg leading-none px-2 transition-colors">✕</button>
+        <button onclick="removeSession('${sid}')" class="text-[#7d8590] hover:text-[#f85149] text-lg leading-none px-2 transition-colors flex-shrink-0">✕</button>
       </div>`;
   }
 
@@ -746,7 +1117,6 @@ function updateUI(d) {
 
 function saveConfig() {
   const payload = {
-    proxy: $('cfg_proxy').value,
     target: $('cfg_target').value,
     gc_link: $('cfg_gc').value,
     socket_pool: $('cfg_sockets').value,
@@ -756,10 +1126,21 @@ function saveConfig() {
   fetch('/api/save_config', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload) });
 }
 
+function saveSocket() {
+  const payload = {
+    enabled: $('csock_enabled').checked,
+    dm_receive: $('csock_dm').value,
+    send: $('csock_send').value,
+    keep_alive: $('csock_ka').value,
+    user_agent: $('csock_ua').value,
+  };
+  fetch('/api/save_socket', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload) });
+}
+
 function addSession() {
   const v = $('session_input').value.trim();
   if (!v) return;
-  $('session_input').value = 'Adding...';
+  $('session_input').value = 'Validating…';
   fetch('/api/add_session', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({session_id: v}) })
     .then(r => r.json()).then(res => {
       $('session_input').value = '';
@@ -767,8 +1148,8 @@ function addSession() {
     });
 }
 
-function removeSession(u) {
-  fetch('/api/remove_session', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({username: u}) });
+function removeSession(sid) {
+  fetch('/api/remove_session', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({sid: sid}) });
 }
 
 function toggleEngine() {
@@ -779,8 +1160,14 @@ function toggleEngine() {
     });
 }
 
+function toggleSlow() {
+  const r = $('slow_toggle').checked;
+  fetch('/api/slowmode', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({slowmode: r}) })
+    .then(r => r.json());
+}
+
 function clearLogs() {
-  fetch('/api/clear_logs', { method: 'POST' }).then(() => { allLogs = []; });
+  fetch('/api/clear_logs', { method: 'POST' });
 }
 
 setInterval(() => fetch('/api/state').then(r => r.json()).then(updateUI), 800);
@@ -791,5 +1178,5 @@ fetch('/api/state').then(r => r.json()).then(updateUI);
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
-    print(f"[+] REXI on 0.0.0.0:{port} · backend={IG_BACKEND}", flush=True)
+    print(f"[+] REXI on 0.0.0.0:{port} · backend=igrapiweb sockets · custom socket enabled", flush=True)
     app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)
