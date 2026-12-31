@@ -2,11 +2,26 @@
 import os, re, time, random, threading, hashlib, uuid
 import requests
 from flask import Flask, render_template_string, request, jsonify, session, redirect, url_for
-from instagrapi import Client
-from instagrapi.exceptions import (
-    ChallengeRequired, ClientError, FeedbackRequired,
-    LoginRequired, PleaseWaitFewMinutes, RateLimitError
-)
+
+# ─────────────────────── IG BACKEND ───────────────────────
+# igrapiweb = web endpoints (less flagged than mobile). Falls back to
+# instagrapi only if igrapiweb isn't installed on the host.
+try:
+    from igrapiweb import Client
+    from igrapiweb.exceptions import (
+        ChallengeRequired, ClientError, FeedbackRequired,
+        LoginRequired, PleaseWaitFewMinutes, RateLimitError
+    )
+    IG_BACKEND = "igrapiweb"
+except ImportError:
+    from instagrapi import Client
+    from instagrapi.exceptions import (
+        ChallengeRequired, ClientError, FeedbackRequired,
+        LoginRequired, PleaseWaitFewMinutes, RateLimitError
+    )
+    IG_BACKEND = "instagrapi"
+
+print(f"[+] IG backend: {IG_BACKEND}", flush=True)
 
 app = Flask(__name__)
 app.secret_key = "REXI_SUPER_SECRET"
@@ -117,16 +132,44 @@ def build_client(sessionid, proxy=None):
     if proxy:
         if not proxy.startswith("http"):
             proxy = "http://" + proxy
-        cl.set_proxy(proxy)
-    rng = random.Random(hashlib.sha256((sessionid + str(uuid.uuid4())).encode()).hexdigest())
-    m, model, dev, av, ar, dpi, res = rng.choice(DEVICES)
-    cl.set_device({
-        "manufacturer": m, "model": model, "device": dev,
-        "android_version": av, "android_release": ar,
-        "dpi": f"{dpi}dpi", "resolution": res
-    })
-    cl.set_locale("en_US")
+        try:
+            cl.set_proxy(proxy)
+        except Exception:
+            pass
+    # device fingerprint — helps on mobile backend, harmless on web
+    try:
+        rng = random.Random(hashlib.sha256((sessionid + str(uuid.uuid4())).encode()).hexdigest())
+        m, model, dev, av, ar, dpi, res = rng.choice(DEVICES)
+        cl.set_device({
+            "manufacturer": m, "model": model, "device": dev,
+            "android_version": av, "android_release": ar,
+            "dpi": f"{dpi}dpi", "resolution": res
+        })
+    except Exception:
+        pass
+    try:
+        cl.set_locale("en_US")
+    except Exception:
+        pass
     return cl
+
+# ─────────────── LOW-LEVEL SEND WRAPPERS ───────────────
+def do_send(cl, msg, thread_id):
+    """Send a message. Try direct_send first, then fall back if web fork differs."""
+    try:
+        return cl.direct_send(msg, thread_ids=[thread_id])
+    except AttributeError:
+        return cl.direct_send_text(msg, thread_ids=[thread_id])
+
+def do_nc(cl, thread_id, title):
+    """Update group title (NC). Try known names."""
+    try:
+        return cl.direct_thread_update_title(thread_id, title)
+    except AttributeError:
+        try:
+            return cl.direct_update_thread_title(thread_id, title)
+        except AttributeError:
+            return cl.private_request(f"direct_v2/threads/{thread_id}/update_title/", data={"title": title})
 
 # ─────────────── WORKER (zero-sleep, auto-rotate) ───────────────
 def worker_loop(st, uname, thread_idx, gen):
@@ -144,6 +187,9 @@ def worker_loop(st, uname, thread_idx, gen):
                 st["sessions"][uname]["last_activity"] = time.time()
             except Exception as e:
                 add_log(st, f"[S{thread_idx}] @{uname} connect: {str(e)[:60]}", "ERR")
+                # NO LOGOUT — just drop the client and retry from the same sessionid.
+                # logging out invalidates the cookie and kills 24/7.
+                cl = None
                 time.sleep(0.05)
                 continue
 
@@ -156,9 +202,9 @@ def worker_loop(st, uname, thread_idx, gen):
                 nc_e = random.choice(FLAG_EMOJIS)
                 nc = st["nc_payload"].replace("{hater}", st["target"]).replace("{e1}", nc_e)
                 nc = (nc[:240] + "\u200b" * random.randint(2, 6))[:255]
-                cl.direct_thread_update_title(int(st["thread_id"]), nc)
+                do_nc(cl, int(st["thread_id"]), nc)
             else:
-                cl.direct_send(msg, thread_ids=[int(st["thread_id"])])
+                do_send(cl, msg, int(st["thread_id"]))
 
             st["sessions"][uname]["sent"] += 1
             st["sessions"][uname]["last_activity"] = time.time()
@@ -166,10 +212,7 @@ def worker_loop(st, uname, thread_idx, gen):
 
         except Exception as e:
             add_log(st, f"[S{thread_idx}] @{uname}: {str(e)[:60]}", "WARN")
-            try:
-                cl.logout()
-            except Exception:
-                pass
+            # Rebuild from sessionid — do NOT logout. Cookie stays valid.
             cl = None
             time.sleep(0.05)
 
@@ -231,6 +274,7 @@ def api_state():
         "total_sent": st["total_sent"],
         "wdt_saves": st["wdt_saves"],
         "logs": st["logs"],
+        "backend": IG_BACKEND,
     })
 
 @app.route('/api/add_session', methods=['POST'])
@@ -254,7 +298,7 @@ def api_add_session():
             "last_activity": time.time(),
             "generation": 0,
         }
-        add_log(st, f"Session @{uname} added", "OK")
+        add_log(st, f"Session @{uname} added ({IG_BACKEND})", "OK")
         return jsonify({"success": True})
     except Exception as e:
         return jsonify({"success": False, "error": str(e)[:80]})
@@ -294,7 +338,7 @@ def api_toggle():
         if not st["target"] or not st["thread_id"]:
             return jsonify({"success": False, "error": "Missing config"})
         st["running"] = True
-        add_log(st, f"ENGINE ON — {st['socket_pool']} sockets/acc", "OK")
+        add_log(st, f"ENGINE ON — {st['socket_pool']} sockets/acc · backend={IG_BACKEND}", "OK")
         threading.Thread(target=watchdog_loop, args=(st,), daemon=True).start()
         for uname, s in st["sessions"].items():
             s["generation"] = s.get("generation", 0) + 1
@@ -311,7 +355,7 @@ def api_clear_logs():
     get_state()["logs"] = []
     return jsonify({"success": True})
 
-# ─────────────── TEMPLATES ───────────────
+# ─────────────── TEMPLATES (unchanged) ───────────────
 LOGIN_TEMPLATE = """
 <!DOCTYPE html>
 <html lang="en"><head>
@@ -505,7 +549,7 @@ input:checked + .slider:before{transform:translateX(24px);background:#fff}
       </div>
       <div>
         <div class="text-white font-semibold text-lg leading-tight">REXI Panel</div>
-        <div class="text-[#7d8590] text-xs font-mono">Instagram Engine · v6</div>
+        <div class="text-[#7d8590] text-xs font-mono" id="backend_label">Instagram Engine · v6</div>
       </div>
     </div>
     <a href="/logout" class="btn-secondary">Sign Out</a>
@@ -660,6 +704,8 @@ function updateUI(d) {
   $('stat_sockets').innerText = d.socket_pool;
   $('stat_live').innerText = Object.keys(d.sessions).length;
 
+  if (d.backend) $('backend_label').innerText = 'Instagram Engine · ' + d.backend;
+
   $('engine_toggle').checked = !!d.running;
   $('engine_status').innerText = d.running ? 'ACTIVE' : 'STANDBY';
   $('engine_status').className = 'text-sm font-semibold font-mono ' + (d.running ? 'text-[#3fb950]' : 'text-[#7d8590]');
@@ -745,5 +791,5 @@ fetch('/api/state').then(r => r.json()).then(updateUI);
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
-    print(f"[+] REXI on 0.0.0.0:{port}")
+    print(f"[+] REXI on 0.0.0.0:{port} · backend={IG_BACKEND}", flush=True)
     app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)
